@@ -1,7 +1,7 @@
 {
   "name": "koi",
   "description": "Review GitHub pull requests in the Koi UI in your browser",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "author": {
     "name": "Nikita Filatov"
   },
