@@ -1,0 +1,393 @@
+#!/bin/sh
+# Koi launcher for the Claude Code plugin: ${CLAUDE_PLUGIN_ROOT}/bin/koi <command>.
+#
+#   koi open [--no-open] [--agent claude|codex] [<pr-url>]
+#                                     start (or reuse) "Koi --serve", open the UI
+#   koi status                        print whether the server runs
+#   koi stop                          stop the server
+#   koi mcp [--agent claude|codex]     serve agent tools over stdio
+#
+# Environment:
+#   KOI_BIN           the Koi executable (default: an installed Koi app, else
+#                     the release that matches this plugin, downloaded once
+#                     to ~/.koi/app/<version>/Koi.app)
+#   KOI_STATE_FILE    the server state file (default: ~/.koi/server.json)
+#   KOI_LOG_FILE      the server log (default: ~/.koi/server.log)
+#   KOI_RELEASES_URL  where releases are downloaded from (default: the public
+#                     n-filatov/reviewcalm-releases GitHub releases)
+#
+# macOS only. POSIX sh; needs only curl, sed, awk, tar, codesign and open.
+
+set -u
+
+KOI_DIR="${HOME}/.koi"
+STATE_FILE="${KOI_STATE_FILE:-${KOI_DIR}/server.json}"
+LOG_FILE="${KOI_LOG_FILE:-${KOI_DIR}/server.log}"
+START_TIMEOUT_TENTHS=200 # 20 s
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+PLUGIN_DIR=$(cd "${SCRIPT_DIR}/.." && pwd)
+REPO_ROOT=$(cd "${SCRIPT_DIR}/../../.." 2>/dev/null && pwd)
+APP_DIR="${KOI_DIR}/app"
+RELEASES_URL="${KOI_RELEASES_URL:-https://github.com/n-filatov/reviewcalm-releases/releases/download}"
+# A downloaded app must be signed with this Developer ID team.
+TEAM_ID="ZYPDS5W635"
+DOWNLOAD_LOCK_TENTHS=1800 # 3 min
+
+die() {
+  printf 'koi: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  koi open [--no-open] [--agent claude|codex] [<pr-url>]
+                                    start or reuse the Koi server and open the UI;
+                                    --agent is the agent that runs Koi (default claude):
+                                    Guides and Review use it
+  koi status                        show whether the Koi server runs
+  koi stop                          stop the Koi server
+  koi mcp [--agent claude|codex]     serve Koi tools over stdio
+EOF
+}
+
+# --- Koi binary --------------------------------------------------------------
+
+# Prints the main executable of the .app bundle $1, or fails.
+app_executable() {
+  app=$1
+  [ -d "${app}/Contents/MacOS" ] || return 1
+  if [ -x /usr/libexec/PlistBuddy ] && [ -f "${app}/Contents/Info.plist" ]; then
+    name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${app}/Contents/Info.plist" 2>/dev/null)
+    if [ -n "${name}" ] && [ -f "${app}/Contents/MacOS/${name}" ] && [ -x "${app}/Contents/MacOS/${name}" ]; then
+      printf '%s\n' "${app}/Contents/MacOS/${name}"
+      return 0
+    fi
+  fi
+  for f in "${app}"/Contents/MacOS/*; do
+    if [ -f "$f" ] && [ -x "$f" ]; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The version of this plugin (from .claude-plugin/plugin.json), or nothing.
+plugin_version() {
+  f="${PLUGIN_DIR}/.claude-plugin/plugin.json"
+  [ -f "$f" ] || return 0
+  tr -d '\n\r' <"$f" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+}
+
+# Succeeds when $1 is a release version, for example 0.12.0 (not 0.0.1-spike).
+release_version() {
+  printf '%s' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
+}
+
+# Succeeds when the version $1 is the same as or newer than $2 (x.y.z).
+version_at_least() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    split(a, x, "."); split(b, y, ".")
+    for (i = 1; i <= 3; i++) {
+      if (x[i] + 0 > y[i] + 0) exit 0
+      if (x[i] + 0 < y[i] + 0) exit 1
+    }
+    exit 0
+  }'
+}
+
+# The CFBundleShortVersionString of the .app bundle $1, or nothing.
+app_version() {
+  /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$1/Contents/Info.plist" 2>/dev/null
+}
+
+# Prints the executable of the installed release app $1 when it is new enough
+# for this plugin (it has serve mode), or fails.
+release_app_executable() {
+  [ -d "$1" ] || return 1
+  if release_version "${WANT}"; then
+    have=$(app_version "$1")
+    version_at_least "${have:-0.0.0}" "${WANT}" || return 1
+  fi
+  app_executable "$1"
+}
+
+# Downloads the Koi release ${WANT} to ${APP_DIR}/${WANT}/Koi.app, checks its
+# signature and removes older downloads. Prints the executable, or fails.
+download_app() {
+  target="${APP_DIR}/${WANT}/Koi.app"
+  mkdir -p "${APP_DIR}" || die "cannot create ${APP_DIR}."
+  lock="${APP_DIR}/.download.lock"
+  # Another `koi open` or `koi mcp` may be downloading the same app.
+  i=0
+  until mkdir "${lock}" 2>/dev/null; do
+    [ "$i" -ge "${DOWNLOAD_LOCK_TENTHS}" ] && die "another download of Koi did not finish in 3 min. Remove ${lock} and try again."
+    sleep 0.1
+    i=$((i + 1))
+  done
+  # The other process may have finished the download.
+  if app_executable "${target}"; then
+    rmdir "${lock}"
+    return 0
+  fi
+  tmp="${APP_DIR}/.download.$$"
+  rm -rf "${tmp}"
+  mkdir -p "${tmp}"
+  cleanup() { rm -rf "${tmp}"; rmdir "${lock}" 2>/dev/null; }
+  url="${RELEASES_URL}/v${WANT}/Koi_universal.app.tar.gz"
+  printf 'koi: downloading Koi %s (about 20 MB) from %s\n' "${WANT}" "${url}" >&2
+  if ! curl -fsSL --retry 2 --connect-timeout 15 -o "${tmp}/Koi.app.tar.gz" "${url}"; then
+    cleanup
+    die "could not download Koi ${WANT} from ${url}. Check your connection, or install Koi from https://github.com/n-filatov/reviewcalm-releases/releases."
+  fi
+  if ! tar -xzf "${tmp}/Koi.app.tar.gz" -C "${tmp}" || [ ! -d "${tmp}/Koi.app" ]; then
+    cleanup
+    die "the Koi ${WANT} download is not a valid app archive."
+  fi
+  if ! codesign --verify --deep --strict \
+    -R="anchor apple generic and certificate leaf[subject.OU] = \"${TEAM_ID}\"" "${tmp}/Koi.app" 2>/dev/null; then
+    cleanup
+    die "the Koi ${WANT} download does not have the Koi developer signature. It was not installed."
+  fi
+  rm -rf "${APP_DIR:?}/${WANT}"
+  mkdir -p "${APP_DIR}/${WANT}" && mv "${tmp}/Koi.app" "${target}" || { cleanup; die "cannot install Koi to ${target}."; }
+  cleanup
+  # Keep only this version. A server that still runs an old copy keeps working.
+  for old in "${APP_DIR}"/*; do
+    [ -d "${old}" ] && [ "${old}" != "${APP_DIR}/${WANT}" ] && rm -rf "${old}"
+  done
+  printf 'koi: installed Koi %s in %s\n' "${WANT}" "${target}" >&2
+  app_executable "${target}"
+}
+
+find_koi_bin() {
+  if [ -n "${KOI_BIN:-}" ]; then
+    [ -f "${KOI_BIN}" ] && [ -x "${KOI_BIN}" ] || die "KOI_BIN is set to '${KOI_BIN}', but that is not an executable file."
+    printf '%s\n' "${KOI_BIN}"
+    return 0
+  fi
+  [ "$(uname -s)" = "Darwin" ] || die "Koi runs on macOS only."
+  WANT=$(plugin_version)
+  # Development: a local build in this repository, or an installed Koi Dev.
+  if [ -n "${REPO_ROOT}" ]; then
+    app_executable "${REPO_ROOT}/packages/tauri/src-tauri/target/release/bundle/macos/Koi Dev.app" && return 0
+  fi
+  app_executable "/Applications/Koi Dev.app" && return 0
+  # An installed Koi that is new enough for this plugin.
+  release_app_executable "/Applications/Koi.app" && return 0
+  release_app_executable "${HOME}/Applications/Koi.app" && return 0
+  if release_version "${WANT}"; then
+    app_executable "${APP_DIR}/${WANT}/Koi.app" && return 0
+    download_app
+    return
+  fi
+  cat >&2 <<EOF
+koi: the Koi app was not found, and this plugin build (version ${WANT:-unknown})
+has no release to download. Looked for:
+  \$KOI_BIN (not set)
+  ${REPO_ROOT:-<repo>}/packages/tauri/src-tauri/target/release/bundle/macos/Koi Dev.app
+  /Applications/Koi Dev.app
+  /Applications/Koi.app
+Build Koi Dev locally (see "Dev builds" in the repository CLAUDE.md), or set
+KOI_BIN to the Koi executable (for example ".../Koi Dev.app/Contents/MacOS/reviewcalm").
+EOF
+  exit 1
+}
+
+# --- State file and server ---------------------------------------------------
+
+# Prints the value of the key $1 from the state file (string or number), or nothing.
+state_field() {
+  [ -f "${STATE_FILE}" ] || return 0
+  tr -d '\n\r' <"${STATE_FILE}" | sed -n \
+    -e "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" \
+    -e "t" \
+    -e "s/.*\"$1\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p"
+}
+
+PORT=""
+TOKEN=""
+PID=""
+VERSION=""
+
+load_state() {
+  PORT=$(state_field port)
+  TOKEN=$(state_field token)
+  PID=$(state_field pid)
+  VERSION=$(state_field version)
+}
+
+# Succeeds when the server on $PORT answers /api/health with ok:true.
+healthy() {
+  [ -n "${PORT}" ] || return 1
+  body=$(curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/health" 2>/dev/null) || return 1
+  printf '%s' "${body}" | tr -d ' \n\r\t' | grep -q '"ok":true'
+}
+
+pid_alive() {
+  [ -n "$1" ] && kill -0 "$1" 2>/dev/null
+}
+
+start_server() {
+  bin=$(find_koi_bin) || exit 1
+  mkdir -p "$(dirname "${STATE_FILE}")" "$(dirname "${LOG_FILE}")" || die "cannot create the directory for ${STATE_FILE}."
+  printf '\n--- %s: %s --serve --state-file %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${bin}" "${STATE_FILE}" >>"${LOG_FILE}"
+  nohup "${bin}" --serve --state-file "${STATE_FILE}" >>"${LOG_FILE}" 2>&1 </dev/null &
+
+  i=0
+  while [ "$i" -lt "${START_TIMEOUT_TENTHS}" ]; do
+    if [ -f "${STATE_FILE}" ]; then
+      load_state
+      healthy && return 0
+    fi
+    # Another open or MCP client may have won the server's instance lock.
+    sleep 0.1
+    i=$((i + 1))
+  done
+  die "the Koi server did not start in 20 s. See the log: ${LOG_FILE}"
+}
+
+# URL-encodes $1 (RFC 3986 unreserved characters stay as they are).
+urlencode() {
+  printf '%s' "$1" | LC_ALL=C awk '
+    BEGIN {
+      for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i
+    }
+    {
+      if (NR > 1) out = out "%0A"
+      n = length($0)
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        if (c ~ /[A-Za-z0-9._~-]/) out = out c
+        else out = out sprintf("%%%02X", ord[c])
+      }
+    }
+    END { printf "%s", out }'
+}
+
+open_in_browser() {
+  if command -v open >/dev/null 2>&1 && [ "$(uname -s)" = "Darwin" ]; then
+    open "$1"
+  elif command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$1" >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+
+# --- Commands ----------------------------------------------------------------
+
+cmd_open() {
+  no_open=0
+  pr_url=""
+  agent="claude"
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --no-open) no_open=1 ;;
+      --agent)
+        [ $# -gt 1 ] || die "--agent needs a value: claude or codex"
+        agent=$2
+        shift
+        ;;
+      --agent=*) agent=${1#--agent=} ;;
+      -h | --help) usage; exit 0 ;;
+      -*) die "unknown option for open: $1" ;;
+      *)
+        [ -z "${pr_url}" ] || die "open takes one PR URL, got another: $1"
+        pr_url=$1
+        ;;
+    esac
+    shift
+  done
+  case ${agent} in
+    claude | codex) ;;
+    *) die "unknown agent '${agent}': use claude or codex" ;;
+  esac
+
+  load_state
+  if healthy; then
+    state="reused the running Koi server"
+  else
+    start_server
+    state="started the Koi server"
+  fi
+
+  url="http://127.0.0.1:${PORT}/?agent=${agent}"
+  if [ -n "${pr_url}" ]; then
+    url="${url}&open=$(urlencode "${pr_url}")"
+  fi
+
+  printf 'koi: %s (port %s, pid %s, version %s).\n' "${state}" "${PORT}" "${PID:-?}" "${VERSION:-?}"
+  if [ "${no_open}" -eq 1 ]; then
+    printf 'Koi URL: %s\n' "${url}"
+  elif open_in_browser "${url}"; then
+    printf 'Koi is open in the browser: %s\n' "${url}"
+  else
+    printf 'koi: could not open a browser. Open this URL: %s\n' "${url}"
+  fi
+}
+
+cmd_status() {
+  load_state
+  if healthy; then
+    printf 'running\nport: %s\npid: %s\nversion: %s\nurl: http://127.0.0.1:%s/\n' \
+      "${PORT}" "${PID:-?}" "${VERSION:-?}" "${PORT}"
+    return 0
+  fi
+  if [ -f "${STATE_FILE}" ]; then
+    printf 'not running (the state file %s is stale)\n' "${STATE_FILE}"
+  else
+    printf 'not running\n'
+  fi
+  return 1
+}
+
+cmd_stop() {
+  load_state
+  if [ ! -f "${STATE_FILE}" ]; then
+    printf 'koi: not running.\n'
+    return 0
+  fi
+  was_healthy=0
+  if healthy; then
+    was_healthy=1
+    if [ -n "${TOKEN}" ]; then
+      curl -fsS --max-time 5 -X POST -H "X-Koi-Token: ${TOKEN}" \
+        "http://127.0.0.1:${PORT}/api/shutdown" >/dev/null 2>&1 || true
+    fi
+    i=0
+    while [ "$i" -lt 50 ] && { pid_alive "${PID}" || healthy; }; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+  elif pid_alive "${PID}" && ! ps -p "${PID}" -o command= 2>/dev/null | grep -q -- '--serve'; then
+    # The pid of a stale state file now belongs to another process: leave it alone.
+    PID=""
+  fi
+  if pid_alive "${PID}"; then
+    [ "${was_healthy}" -eq 1 ] && printf 'koi: the server did not exit after /api/shutdown; killing pid %s.\n' "${PID}"
+    kill "${PID}" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 30 ] && pid_alive "${PID}"; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    pid_alive "${PID}" && die "the Koi server (pid ${PID}) did not stop."
+  fi
+  rm -f "${STATE_FILE}"
+  printf 'koi: stopped.\n'
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case ${cmd} in
+  open) cmd_open "$@" ;;
+  status) cmd_status ;;
+  stop) cmd_stop ;;
+  mcp) bin=$(find_koi_bin) && exec "${bin}" --mcp --state-file "${STATE_FILE}" "$@" ;;
+  -h | --help | help) usage ;;
+  "") usage >&2; exit 2 ;;
+  *) printf 'koi: unknown command: %s\n' "${cmd}" >&2; usage >&2; exit 2 ;;
+esac

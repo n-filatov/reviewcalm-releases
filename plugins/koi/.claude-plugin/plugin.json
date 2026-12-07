@@ -1,0 +1,15 @@
+{
+  "name": "koi",
+  "description": "Review GitHub pull requests in the Koi UI in your browser",
+  "version": "0.12.0",
+  "author": {
+    "name": "Nikita Filatov"
+  },
+  "repository": "https://github.com/n-filatov/reviewcalm-releases",
+  "keywords": [
+    "code-review",
+    "pull-request",
+    "github",
+    "koi"
+  ]
+}

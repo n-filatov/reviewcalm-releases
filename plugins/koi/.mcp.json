@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "koi": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/koi",
+      "args": ["mcp", "--agent", "claude"]
+    }
+  }
+}

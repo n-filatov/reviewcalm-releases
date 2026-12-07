@@ -1,0 +1,12 @@
+{
+  "name": "koi",
+  "description": "Koi: review GitHub pull requests in the Koi UI in your browser",
+  "owner": { "name": "Nikita Filatov" },
+  "plugins": [
+    {
+      "name": "koi",
+      "description": "Review GitHub pull requests in the Koi UI in your browser. macOS only.",
+      "source": "./plugins/koi"
+    }
+  ]
+}
