@@ -2,7 +2,9 @@
 # Koi launcher for the Claude Code plugin: ${CLAUDE_PLUGIN_ROOT}/bin/koi <command>.
 #
 #   koi open [--no-open] [--agent claude|codex] [<pr-url>]
-#                                     start (or reuse) "Koi --serve", open the UI
+#                                     start (or reuse) "Koi --serve", open the UI;
+#                                     a running server older than this plugin
+#                                     is restarted
 #   koi status                        print whether the server runs
 #   koi stop                          stop the server
 #   koi mcp [--agent claude|codex]     serve agent tools over stdio
@@ -226,6 +228,16 @@ healthy() {
   printf '%s' "${body}" | tr -d ' \n\r\t' | grep -q '"ok":true'
 }
 
+# Succeeds when the running server (the loaded state) is a release older than
+# this plugin, for example after a plugin update. KOI_BIN and development
+# builds are never restarted.
+server_outdated() {
+  [ -z "${KOI_BIN:-}" ] || return 1
+  want=$(plugin_version)
+  release_version "${want}" && release_version "${VERSION}" || return 1
+  ! version_at_least "${VERSION}" "${want}"
+}
+
 pid_alive() {
   [ -n "$1" ] && kill -0 "$1" 2>/dev/null
 }
@@ -307,11 +319,19 @@ cmd_open() {
   esac
 
   load_state
+  if healthy && server_outdated; then
+    printf 'koi: the running Koi server is version %s, older than this plugin (%s). Restarting it.\n' "${VERSION}" "$(plugin_version)"
+    stop_server
+    load_state
+    restarted=1
+  else
+    restarted=0
+  fi
   if healthy; then
     state="reused the running Koi server"
   else
     start_server
-    state="started the Koi server"
+    if [ "${restarted}" -eq 1 ]; then state="restarted the Koi server"; else state="started the Koi server"; fi
   fi
 
   url="http://127.0.0.1:${PORT}/?agent=${agent}"
@@ -344,12 +364,8 @@ cmd_status() {
   return 1
 }
 
-cmd_stop() {
-  load_state
-  if [ ! -f "${STATE_FILE}" ]; then
-    printf 'koi: not running.\n'
-    return 0
-  fi
+# Stops the server of the loaded state and removes the state file.
+stop_server() {
   was_healthy=0
   if healthy; then
     was_healthy=1
@@ -377,6 +393,15 @@ cmd_stop() {
     pid_alive "${PID}" && die "the Koi server (pid ${PID}) did not stop."
   fi
   rm -f "${STATE_FILE}"
+}
+
+cmd_stop() {
+  load_state
+  if [ ! -f "${STATE_FILE}" ]; then
+    printf 'koi: not running.\n'
+    return 0
+  fi
+  stop_server
   printf 'koi: stopped.\n'
 }
 

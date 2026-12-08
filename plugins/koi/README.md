@@ -20,8 +20,22 @@ it for later runs.
 
 Each release (`npm run release:create`) sets the plugin version to the app
 version, and the Release workflow publishes the plugin to the public
-`n-filatov/reviewcalm-releases` repository, which is the marketplace. After a
-plugin update, run `/koi stop` once so that the next `/koi` starts the new app.
+`n-filatov/reviewcalm-releases` repository, which is the marketplace.
+
+## Updates
+
+Claude Code does not update plugins of third-party marketplaces by default.
+Turn on auto-update for the `koi` marketplace in `/plugin` → Marketplaces, or
+update by hand and restart Claude Code:
+
+```sh
+claude plugin marketplace update koi && claude plugin update koi@koi
+```
+
+When a newer Koi release exists, Koi pages show a notice. Its **Update plugin**
+button asks the Koi server to run this command; restart Claude Code after it.
+The next `/koi` after an update restarts a running Koi server that is older
+than the plugin, so the new version starts without `/koi stop`.
 
 ## Try it locally
 
